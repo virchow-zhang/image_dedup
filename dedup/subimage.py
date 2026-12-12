@@ -13,25 +13,10 @@ main 线的 v3 此前没有这一层，导致「整图哈希」的天然盲区 �
 import cv2
 import numpy as np
 
+from .imaging import read_gray_capped
+
 LEVELS = (256, 512, 1024)
 SCALES = (1.0, 0.85, 0.7, 0.55)
-
-
-def read_gray_capped(path: str, max_dim: int = 1024):
-    """读灰度并把最长边压到 max_dim 以内"""
-    from PIL import Image
-    try:
-        with Image.open(path) as im:
-            im.draft('L', (max_dim, max_dim))
-            g = np.asarray(im.convert('L'))
-    except Exception:
-        g = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-        if g is None:
-            return None
-    if max(g.shape) > max_dim:
-        f = max_dim / max(g.shape)
-        g = cv2.resize(g, None, fx=f, fy=f, interpolation=cv2.INTER_AREA)
-    return np.ascontiguousarray(g)
 
 
 def _coarse_to_fine(big: np.ndarray, small: np.ndarray, early_floor: float = 0.0):
@@ -59,11 +44,12 @@ def _coarse_to_fine(big: np.ndarray, small: np.ndarray, early_floor: float = 0.0
                 continue
             tmpl = cv2.resize(small, (tw, th), interpolation=cv2.INTER_AREA)
             tf = tmpl.astype(np.float32)
+            if tf.std() < 1.0:
+                continue
             tn = (tf - tf.mean()) / (tf.std() + 1e-8)
 
             if prev_center is None:
-                res = cv2.matchTemplate(big_l.astype(np.float32), tn,
-                                        cv2.TM_CCOEFF_NORMED)
+                res = cv2.matchTemplate(big_l.astype(np.float32), tn, cv2.TM_CCOEFF_NORMED)
                 _, max_val, _, max_loc = cv2.minMaxLoc(res)
             else:
                 cx = prev_center[0] * bw_l / prev_shape[1]
@@ -92,13 +78,26 @@ def _coarse_to_fine(big: np.ndarray, small: np.ndarray, early_floor: float = 0.0
     return best_score, best_pos, best_scale
 
 
-def check_subimage_arrays(big: np.ndarray, small: np.ndarray,
-                          threshold: float = 0.85):
+def check_subimage_arrays(big: np.ndarray, small: np.ndarray, threshold: float = 0.85, window=None):
     """已加载灰度图版本的裁剪检测（避免每个候选对都重复读盘）"""
     if big is None or small is None:
         return None
     bh, bw = big.shape[:2]
     sh, sw = small.shape[:2]
+
+    # The two files may have been downsampled by different factors.
+    # Verify the indexed window at its actual dimensions before the scale sweep.
+    if window and min(sh, sw) >= 24:
+        fx, fy, fraction = window
+        x, y = round(bw * fx), round(bh * fy)
+        w, h = round(bw * fraction), round(bh * fraction)
+        if min(w, h) >= 24 and abs((w / h) / (sw / sh) - 1) < 0.03:
+            crop = big[y : y + h, x : x + w]
+            template = cv2.resize(small, (w, h), interpolation=cv2.INTER_AREA)
+            if min(crop.std(), template.std()) >= 4:
+                score = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED).item()
+                if score >= threshold:
+                    return dict(score=score, pos=(x, y), scale=w / sw, box=(x, y, w, h))
 
     # 面积太接近 → 不是裁剪关系；小图反而更大 → 尺寸异常
     if sh * sw > bh * bw * 0.85:
@@ -108,25 +107,25 @@ def check_subimage_arrays(big: np.ndarray, small: np.ndarray,
     if sw >= bw or sh >= bh:
         return None
 
-    try:
-        score, pos, scale = _coarse_to_fine(big, small,
-                                            early_floor=max(0.0, threshold - 0.25))
-    except Exception:
-        return None
+    score, pos, scale = _coarse_to_fine(big, small, early_floor=max(0.0, threshold - 0.25))
     if score < threshold or pos is None:
         return None
 
     tw = int(sw * scale)
     th = int(sh * scale)
-    return {'score': float(score), 'pos': (int(pos[0]), int(pos[1])),
-            'scale': float(scale), 'box': (int(pos[0]), int(pos[1]), tw, th)}
+    return {
+        "score": float(score),
+        "pos": (int(pos[0]), int(pos[1])),
+        "scale": float(scale),
+        "box": (int(pos[0]), int(pos[1]), tw, th),
+    }
 
 
-def check_subimage(big_path: str, small_path: str, threshold: float = 0.85,
-                   max_dim: int = 1024):
+def check_subimage(big_path: str, small_path: str, threshold: float = 0.85, max_dim: int = 1024):
     """small 是否为 big 的裁剪副本。返回 None 或 dict(score, pos, scale, box)。"""
-    return check_subimage_arrays(read_gray_capped(big_path, max_dim),
-                                 read_gray_capped(small_path, max_dim), threshold)
+    return check_subimage_arrays(
+        read_gray_capped(big_path, max_dim), read_gray_capped(small_path, max_dim), threshold
+    )
 
 
 class SubimageCache:
@@ -147,8 +146,9 @@ class SubimageCache:
         return self._cache[path]
 
 
-def subimage_candidate_pairs(sizes, min_ratio: float = 1.5, max_ratio: float = 4.0,
-                             max_pairs: int = 2000):
+def subimage_candidate_pairs(
+    sizes, min_ratio: float = 1.5, max_ratio: float = 4.0, max_pairs: int = 2000
+):
     """
     从 (w, h) 尺寸数组里筛出可能的「大图包含小图」候选对。
     返回 [(i, j, big_idx, small_idx), ...]，i<j，按面积比从大到小排序。
@@ -165,17 +165,19 @@ def subimage_candidate_pairs(sizes, min_ratio: float = 1.5, max_ratio: float = 4
     area = w * h
     ar = w / np.maximum(h, 1)
 
-    big = area[:, None] >= area[None, :]          # big[a,b] = a 比 b 大
-    ratio = np.maximum(area[:, None], area[None, :]) / \
-        np.maximum(np.minimum(area[:, None], area[None, :]), 1)
-    ar_ratio = np.maximum(ar[:, None], ar[None, :]) / \
-        np.maximum(np.minimum(ar[:, None], ar[None, :]), 1e-6)
+    big = area[:, None] >= area[None, :]  # big[a,b] = a 比 b 大
+    ratio = np.maximum(area[:, None], area[None, :]) / np.maximum(
+        np.minimum(area[:, None], area[None, :]), 1
+    )
+    ar_ratio = np.maximum(ar[:, None], ar[None, :]) / np.maximum(
+        np.minimum(ar[:, None], ar[None, :]), 1e-6
+    )
 
     iu = np.triu(np.ones((n, n), bool), k=1)
     ok = iu & (ratio <= max_ratio) & (ratio >= min_ratio) & (ar_ratio <= 2.0)
 
     rows, cols = np.where(ok)
-    order = np.argsort(-ratio[rows, cols])        # 面积比大的优先
+    order = np.argsort(-ratio[rows, cols])  # 面积比大的优先
     out = []
     for k in order:
         a, b = int(rows[k]), int(cols[k])

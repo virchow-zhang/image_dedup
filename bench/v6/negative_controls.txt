@@ -1,0 +1,6 @@
+blot 0 / 5
+fluorescence 0 / 5
+histology 0 / 5
+gel 0 / 5
+barplot 1 / 5
+scatter 0 / 5

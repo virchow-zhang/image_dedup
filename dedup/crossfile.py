@@ -26,32 +26,61 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
 from .bow import bow_candidates, compute_bow_keys
 from .edge_overlap import check_edge_overlap
-from .subimage import (SubimageCache, check_subimage_arrays, read_gray_capped,
-                        subimage_candidate_pairs)
+from .evidence import distributed_match
+from .imaging import EXCLUDE_DIRS as EXCLUDE_DIRS
+from .imaging import IMAGE_EXTENSIONS as IMAGE_EXTENSIONS
+from .imaging import decode, discover, original_box
+from .subimage import (
+    SubimageCache,
+    check_subimage_arrays,
+    read_gray_capped,
+)
 
-IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff',
-                    '.gif', '.webp', '.svs', '.ndpi', '.vsi'}
-EXCLUDE_DIRS = {'visualization', 'venv', '.git', '__pycache__', 'node_modules',
-                '_thumbnails'}
-CHANNEL_SUFFIXES = ['_CH1', '_CH2', '_CH3', '_CH4', '_CH5', '_Overlay',
-                    '_Bright', '_DIC', '_GFP', '_RFP', '_DAPI', '_Cy3',
-                    '_Cy5', '_FITC', '_TRITC']
+CHANNEL_SUFFIXES = [
+    "_CH1",
+    "_CH2",
+    "_CH3",
+    "_CH4",
+    "_CH5",
+    "_Overlay",
+    "_Bright",
+    "_DIC",
+    "_GFP",
+    "_RFP",
+    "_DAPI",
+    "_Cy3",
+    "_Cy5",
+    "_FITC",
+    "_TRITC",
+]
 
 # 参与索引的几何变换。
 # ±15°/±30° 这四档是关键：只索引 90° 整数倍时，**任意角度旋转**的副本
 # （如 17°）哈希差异巨大、根本进不了候选集，召回直接为 0。
 # 加上粗角度覆盖后，17° 旋转可由 rot345 档补到 2° 残差，落进哈希容差内。
-GEOMETRY = ('id', 'rot90', 'rot180', 'rot270', 'flipH', 'flipV',
-            'rot15', 'rot345', 'rot30', 'rot330')
+GEOMETRY = (
+    "id",
+    "transpose",
+    "transverse",
+    "rot90",
+    "rot180",
+    "rot270",
+    "flipH",
+    "flipV",
+    "rot15",
+    "rot345",
+    "rot30",
+    "rot330",
+)
 
-_POPCOUNT = np.array([bin(i).count('1') for i in range(256)], np.uint8)
+_POPCOUNT = np.array([bin(i).count("1") for i in range(256)], np.uint8)
 
 
 # ---------------------------------------------------------------- 记录
@@ -64,11 +93,11 @@ class ImageRecord:
     width: int
     height: int
     gray_std: float
-    phash: np.ndarray            # 每行 uint64 位（hash_size² 位，packbits 后按 64 对齐）
+    phash: np.ndarray  # 每行 uint64 位（hash_size² 位，packbits 后按 64 对齐）
     dhash: np.ndarray
     geom_hash: Dict[str, np.ndarray] = field(default_factory=dict)
-    sub_hash: Optional[np.ndarray] = None   # (K, words) 若干子窗口的 pHash
-    bow_keys: Optional[np.ndarray] = None    # ORB 词袋键（uint32 去重数组）
+    sub_hash: Optional[np.ndarray] = None  # (K, words) 若干子窗口的 pHash
+    bow_keys: Optional[np.ndarray] = None  # ORB 词袋键（uint32 去重数组）
     hist: Optional[np.ndarray] = None
     gray_small: Optional[np.ndarray] = None
 
@@ -79,7 +108,7 @@ def _bits_to_u64(bits: np.ndarray) -> np.ndarray:
     pad = (-len(flat)) % 64
     if pad:
         flat = np.concatenate([flat, np.zeros(pad, np.uint8)])
-    packed = np.packbits(flat.reshape(-1, 8), axis=1, bitorder='big')
+    packed = np.packbits(flat.reshape(-1, 8), axis=1, bitorder="big")
     return packed.reshape(-1, 8).copy().view(np.uint64).ravel()
 
 
@@ -99,12 +128,12 @@ def _dhash_bits(gray: np.ndarray, hash_size: int) -> np.ndarray:
 
 # 子窗口布局：(中心相对坐标 x0, y0, 边长占比)。用于「裁剪副本」的候选生成。
 SUB_WINDOWS = (
-    (0.20, 0.20, 0.60),   # 居中 60%
-    (0.10, 0.10, 0.80),   # 居中 80%
-    (0.05, 0.05, 0.70),   # 左上
-    (0.25, 0.05, 0.70),   # 右上
-    (0.05, 0.25, 0.70),   # 左下
-    (0.25, 0.25, 0.70),   # 右下
+    (0.20, 0.20, 0.60),  # 居中 60%
+    (0.10, 0.10, 0.80),  # 居中 80%
+    (0.05, 0.05, 0.70),  # 左上
+    (0.25, 0.05, 0.70),  # 右上
+    (0.05, 0.25, 0.70),  # 左下
+    (0.25, 0.25, 0.70),  # 右下
 )
 
 
@@ -115,7 +144,7 @@ def _subwindow_hashes(gray: np.ndarray, hash_size: int) -> np.ndarray:
     for fx, fy, fs in SUB_WINDOWS:
         x0, y0 = int(w * fx), int(h * fy)
         sw, sh = int(w * fs), int(h * fs)
-        sub = gray[y0:y0 + sh, x0:x0 + sw]
+        sub = gray[y0 : y0 + sh, x0 : x0 + sw]
         if sub.size == 0:
             sub = gray
         out.append(_bits_to_u64(_phash_bits(sub, hash_size)))
@@ -124,125 +153,75 @@ def _subwindow_hashes(gray: np.ndarray, hash_size: int) -> np.ndarray:
 
 def _md5_streaming(path: str, chunk: int = 1 << 20) -> str:
     h = hashlib.md5()
-    with open(path, 'rb') as f:
-        for blk in iter(lambda: f.read(chunk), b''):
+    with open(path, "rb") as f:
+        for blk in iter(lambda: f.read(chunk), b""):
             h.update(blk)
     return h.hexdigest()
 
 
-def _load_gray(path: str, max_dim: int = 512) -> Optional[np.ndarray]:
-    """
-    读取灰度图；超大图用 PIL draft 降采样解码，避免内存爆炸。
+def _load_gray(path, max_dim=512):
+    return read_gray_capped(path, max_dim)
 
-    16bit TIF（荧光/共聚焦最常见）不能直接 convert('L')：PIL 会按 8bit 截断，
-    高动态范围图像的绝大部分信息会丢成一片白。这里改用百分位拉伸归一化。
-    """
-    from PIL import Image
-    g = None
+
+def load_record(path: str, hash_size: int = 16, compute_bow: bool = True) -> Optional[ImageRecord]:
     try:
-        with Image.open(path) as im:
-            if im.mode in ('I;16', 'I;16B', 'I;16L', 'I', 'F'):
-                arr = np.asarray(im, dtype=np.float32)
-                lo, hi = np.percentile(arr, (1.0, 99.0))
-                if hi - lo < 1e-6:
-                    hi = lo + 1.0
-                g = np.clip((arr - lo) / (hi - lo) * 255.0, 0, 255).astype(np.uint8)
-            else:
-                im.draft('L', (max_dim, max_dim))
-                g = np.asarray(im.convert('L'))
-    except Exception:
-        g = None
-    if g is None:
-        g = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-        if g is None:
-            import tifffile
-            try:
-                arr = tifffile.imread(path)
-                if arr.ndim == 3:
-                    arr = arr[..., 0]
-                lo, hi = np.percentile(arr.astype(np.float32), (1.0, 99.0))
-                g = np.clip((arr.astype(np.float32) - lo) / max(hi - lo, 1e-6) * 255,
-                            0, 255).astype(np.uint8)
-            except Exception:
-                return None
-    if max(g.shape) > max_dim:
-        s = max_dim / max(g.shape)
-        g = cv2.resize(g, (max(1, int(g.shape[1] * s)), max(1, int(g.shape[0] * s))),
-                       interpolation=cv2.INTER_AREA)
-    return np.ascontiguousarray(g)
-
-
-def load_record(path: str, hash_size: int = 16,
-                compute_bow: bool = True) -> Optional[ImageRecord]:
-    gray = _load_gray(path)
-    if gray is None or gray.size == 0:
-        return None
-    try:
+        gray, (w, h) = decode(path, 512)
         md5 = _md5_streaming(path)
-    except Exception:
+    except (OSError, ValueError):
         return None
-
-    def _geom(g, name):
-        if name == 'id':
-            return g
-        if name == 'rot90':
-            return np.ascontiguousarray(np.rot90(g))
-        if name == 'rot180':
-            return np.ascontiguousarray(g[::-1, ::-1])
-        if name == 'rot270':
-            return np.ascontiguousarray(np.rot90(g, 3))
-        if name == 'flipH':
-            return np.ascontiguousarray(g[:, ::-1])
-        if name == 'flipV':
-            return np.ascontiguousarray(g[::-1, :])
-        if name.startswith('rot'):                     # rot15 / rot345 / rot30 / rot330
-            ang = int(name[3:])
-            h, w = g.shape[:2]
-            M = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
-            return cv2.warpAffine(g, M, (w, h), flags=cv2.INTER_LINEAR,
-                                  borderMode=cv2.BORDER_REPLICATE)
-        raise ValueError(name)
 
     ph = _bits_to_u64(_phash_bits(gray, hash_size))
     dh = _bits_to_u64(_dhash_bits(gray, hash_size))
-    geom = {t: _bits_to_u64(_phash_bits(_geom(gray, t), hash_size)) for t in GEOMETRY}
+    geom = {t: _bits_to_u64(_phash_bits(_apply_geom(gray, t), hash_size)) for t in GEOMETRY}
     sub = _subwindow_hashes(gray, hash_size)
-    # ORB 词袋键只在启用该层时才算：每图上千个 int 装进 set，
-    # 1200 张会让常驻内存从 ~73MB 涨到 ~257MB，而该层默认关闭。
+    # 仅在特征级验证使用词袋候选时提取 ORB。
     bow = compute_bow_keys(gray) if compute_bow else None
 
     small = cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
     hist = cv2.calcHist([gray], [0], None, [64], [0, 256]).ravel()
     hist = hist / (hist.sum() + 1e-9)
 
-    from PIL import Image
-    with Image.open(path) as im:
-        w, h = im.size
-    return ImageRecord(path=str(Path(path).resolve()), md5=md5, width=w, height=h,
-                       gray_std=float(gray.std()), phash=ph, dhash=dh,
-                       geom_hash=geom, sub_hash=sub, bow_keys=bow, hist=hist, gray_small=small)
+    return ImageRecord(
+        path=str(Path(path).resolve()),
+        md5=md5,
+        width=w,
+        height=h,
+        gray_std=float(gray.std()),
+        phash=ph,
+        dhash=dh,
+        geom_hash=geom,
+        sub_hash=sub,
+        bow_keys=bow,
+        hist=hist,
+        gray_small=small,
+    )
 
 
-def scan_directory(root: str, workers: int = 8, hash_size: int = 16,
-                   compute_bow: bool = True) -> List[ImageRecord]:
-    root_p = Path(root)
-    paths = []
-    seen = set()
-    for p in root_p.rglob('*'):
-        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTENSIONS:
-            continue
-        if any(part in EXCLUDE_DIRS for part in p.relative_to(root_p).parts):
-            continue
-        key = str(p).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        paths.append(str(p))
-    paths.sort()
+def scan_directory(
+    root: str,
+    workers: int = 8,
+    hash_size: int = 16,
+    compute_bow: bool = True,
+    *,
+    paths=None,
+    issues=None,
+) -> List[ImageRecord]:
+    paths = discover(root, issues) if paths is None else paths
+
+    def load(path):
+        try:
+            rec = load_record(path, hash_size, compute_bow)
+            return rec, None if rec else "解码或读取失败"
+        except Exception as exc:
+            if issues is None:
+                raise
+            return None, str(exc)
 
     out: List[ImageRecord] = []
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for rec in ex.map(lambda p: load_record(p, hash_size, compute_bow), paths):
+        for path, (rec, error) in zip(paths, ex.map(load, paths)):
+            if error and issues is not None:
+                issues.append(dict(path=path, stage="跨文件", error=error))
             if rec is not None:
                 out.append(rec)
     return out
@@ -251,8 +230,15 @@ def scan_directory(root: str, workers: int = 8, hash_size: int = 16,
 # ---------------------------------------------------------------- 向量化候选
 
 
-def hamming_close_pairs(hashes: np.ndarray, max_dist: int, chunk: int = 512
-                        ) -> List[Tuple[int, int, int]]:
+def _distances(xor):
+    if hasattr(np, "bitwise_count"):
+        return np.bitwise_count(xor).sum(-1, dtype=np.uint32)
+    return _POPCOUNT[xor.view(np.uint8)].sum(-1, dtype=np.uint32)
+
+
+def hamming_close_pairs(
+    hashes: np.ndarray, max_dist: int, chunk: int = 512
+) -> List[Tuple[int, int, int]]:
     """
     uint64 哈希数组的成对 Hamming 距离，返回距离 <= max_dist 的 (i, j, d)，i<j。
     分块 + 查表 popcount，全程 numpy，没有逐对 Python 调用。
@@ -274,8 +260,9 @@ def hamming_close_pairs(hashes: np.ndarray, max_dist: int, chunk: int = 512
     return out
 
 
-def subwindow_candidates(records: Sequence[ImageRecord], max_dist: int,
-                         chunk: int = 0) -> Dict[Tuple[int, int], Tuple[int, int]]:
+def subwindow_candidates(
+    records: Sequence[ImageRecord], max_dist: int, chunk: int = 0
+) -> Dict[Tuple[int, int], Tuple[int, int]]:
     """
     用「子窗口哈希」找裁剪候选，复杂度 O(n) 级别而不是 O(n²)。
 
@@ -299,15 +286,15 @@ def subwindow_candidates(records: Sequence[ImageRecord], max_dist: int,
     if chunk <= 0:
         chunk = max(16, min(512, 8_000_000 // max(n * wpt, 1)))
 
-    ident = np.stack([r.phash for r in records])                 # (n, wpt)
-    subs = np.stack([r.sub_hash for r in records])               # (n, k, wpt)
+    ident = np.stack([r.phash for r in records])  # (n, wpt)
+    subs = np.stack([r.sub_hash for r in records])  # (n, k, wpt)
 
     for win in range(k):
-        sub_w = subs[:, win, :]                                  # (n, wpt)
+        sub_w = subs[:, win, :]  # (n, wpt)
         for a0 in range(0, n, chunk):
             a1 = min(n, a0 + chunk)
             xor = ident[a0:a1, None, :] ^ sub_w[None, :, :]
-            cnt = _POPCOUNT[xor.view(np.uint8).reshape(a1 - a0, n, wpt * 8)].sum(-1)
+            cnt = _distances(xor)
             rows, cols = np.where(cnt <= max_dist)
             for r, c in zip(rows, cols):
                 gi, gj = a0 + int(r), int(c)
@@ -320,14 +307,13 @@ def subwindow_candidates(records: Sequence[ImageRecord], max_dist: int,
     return best
 
 
-def geometric_candidates(records: Sequence[ImageRecord], max_dist: int,
-                         chunk: int = 0) -> Dict[Tuple[int, int], int]:
+def geometric_candidates(
+    records: Sequence[ImageRecord], max_dist: int, chunk: int = 0
+) -> Dict[Tuple[int, int], int]:
     """
     找出「存在某个几何变换使两者哈希接近」的图对，返回 {(i,j): 最小 Hamming 距离}。
 
-    只需 6 次比较而不是 36 次：几何变换群是封闭的，
-    dist(A^t1, B^t2) = dist(A^id, B^(t2∘t1⁻¹))，
-    所以固定用 A 的恒等哈希去比 B 的 6 个变换即可覆盖全部组合。
+    比较恒等图和各变换图。任意角度插值有方向性。
     全程 numpy 分块 XOR + 查表 popcount，没有逐对 Python 调用。
     """
     n = len(records)
@@ -336,16 +322,16 @@ def geometric_candidates(records: Sequence[ImageRecord], max_dist: int,
         return best
 
     wpt = records[0].phash.size
-    if chunk <= 0:                      # 控制单块内存 ≈ 64MB
+    if chunk <= 0:  # 控制单块内存 ≈ 64MB
         chunk = max(16, min(512, 8_000_000 // max(n * wpt, 1)))
 
-    left = np.stack([r.geom_hash['id'] for r in records])       # (n, wpt)
+    left = np.stack([r.geom_hash["id"] for r in records])  # (n, wpt)
     for t in GEOMETRY:
-        right = np.stack([r.geom_hash[t] for r in records])     # (n, wpt)
+        right = np.stack([r.geom_hash[t] for r in records])  # (n, wpt)
         for a0 in range(0, n, chunk):
             a1 = min(n, a0 + chunk)
             xor = left[a0:a1, None, :] ^ right[None, :, :]
-            cnt = _POPCOUNT[xor.view(np.uint8).reshape(a1 - a0, n, wpt * 8)].sum(-1)
+            cnt = _distances(xor)
             rows, cols = np.where(cnt <= max_dist)
             for r, c in zip(rows, cols):
                 gi, gj = a0 + int(r), int(c)
@@ -372,7 +358,7 @@ def _ssim(a: np.ndarray, b: np.ndarray) -> float:
     sbb = cv2.GaussianBlur(b * b, (11, 11), 1.5) - mu_b * mu_b
     sab = cv2.GaussianBlur(a * b, (11, 11), 1.5) - mu_a * mu_b
     num = (2 * mu_a * mu_b + C1) * (2 * sab + C2)
-    den = (mu_a ** 2 + mu_b ** 2 + C1) * (saa + sbb + C2)
+    den = (mu_a**2 + mu_b**2 + C1) * (saa + sbb + C2)
     return float(np.mean(num / den))
 
 
@@ -388,9 +374,11 @@ def _ssim_z(a: np.ndarray, b: np.ndarray) -> float:
 def _hist_js(h1: np.ndarray, h2: np.ndarray) -> float:
     """Jensen-Shannon 相似度 -> 1 表示完全一致"""
     m = 0.5 * (h1 + h2)
+
     def _kl(p, q):
         mask = p > 0
         return float(np.sum(p[mask] * np.log((p[mask] + 1e-12) / (q[mask] + 1e-12))))
+
     js = 0.5 * _kl(h1, m) + 0.5 * _kl(h2, m)
     return float(max(0.0, 1.0 - js / np.log(2)))
 
@@ -405,7 +393,9 @@ class CrossMatch:
     details: str
     same_channel_base: bool = False
     confidence: float = 0.0
-    vote_details: str = ''
+    vote_details: str = ""
+    a_bbox: Optional[List[int]] = None
+    b_bbox: Optional[List[int]] = None
 
 
 def _same_channel_base(p1: str, p2: str) -> bool:
@@ -417,8 +407,9 @@ def _same_channel_base(p1: str, p2: str) -> bool:
     def base(stem):
         for s in CHANNEL_SUFFIXES:
             if stem.upper().endswith(s.upper()):
-                return stem[:len(stem) - len(s)]
+                return stem[: len(stem) - len(s)]
         return stem
+
     return base(a.stem) == base(b.stem)
 
 
@@ -427,29 +418,35 @@ def _popcount(x: np.ndarray) -> int:
 
 
 def _apply_geom(gray: np.ndarray, name: str) -> np.ndarray:
-    if name == 'id':
+    if name == "id":
         return gray
-    if name == 'rot90':
+    if name == "transpose":
+        return np.ascontiguousarray(gray.T)
+    if name == "transverse":
+        return np.ascontiguousarray(gray.T[::-1, ::-1])
+    if name == "rot90":
         return np.ascontiguousarray(np.rot90(gray))
-    if name == 'rot180':
+    if name == "rot180":
         return np.ascontiguousarray(gray[::-1, ::-1])
-    if name == 'rot270':
+    if name == "rot270":
         return np.ascontiguousarray(np.rot90(gray, 3))
-    if name == 'flipH':
+    if name == "flipH":
         return np.ascontiguousarray(gray[:, ::-1])
-    if name == 'flipV':
+    if name == "flipV":
         return np.ascontiguousarray(gray[::-1, :])
-    if name.startswith('rot'):
+    if name.startswith("rot"):
         ang = int(name[3:])
         h, w = gray.shape[:2]
         M = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
-        return cv2.warpAffine(gray, M, (w, h), flags=cv2.INTER_LINEAR,
-                              borderMode=cv2.BORDER_REPLICATE)
+        return cv2.warpAffine(
+            gray, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
     raise ValueError(name)
 
 
-def verify_pair(r1: ImageRecord, r2: ImageRecord,
-                pthresh: int = 12, min_votes: int = 2) -> Optional[CrossMatch]:
+def verify_pair(
+    r1: ImageRecord, r2: ImageRecord, pthresh: int = 12, min_votes: int = 2
+) -> Optional[CrossMatch]:
     """
     结构类检测器投票：pHash / dHash / SSIM，至少 min_votes 票通过。
     候选阶段只保证「存在某个几何变换使哈希接近」，这里再确认究竟是哪个变换，
@@ -460,7 +457,7 @@ def verify_pair(r1: ImageRecord, r2: ImageRecord,
 
     ident_ph = _popcount(r1.phash ^ r2.phash)
     ident_dh = _popcount(r1.dhash ^ r2.dhash)
-    best_geom, best_t = ident_ph, 'id'
+    best_geom, best_t = ident_ph, "id"
     for t in GEOMETRY:
         d = _popcount(r1.phash ^ r2.geom_hash[t])
         if d < best_geom:
@@ -470,23 +467,33 @@ def verify_pair(r1: ImageRecord, r2: ImageRecord,
     if best_geom <= pthresh:
         votes.append(True)
         sims.append(1 - best_geom / 256)
-        names.append('pHash' + (f'[{best_t}]' if best_t != 'id' else ''))
+        names.append("pHash" + (f"[{best_t}]" if best_t != "id" else ""))
     if ident_dh <= pthresh:
         votes.append(True)
         sims.append(1 - ident_dh / 256)
-        names.append('dHash')
+        names.append("dHash")
 
-    g2 = _apply_geom(r2.gray_small, best_t) if best_t != 'id' else r2.gray_small
+    g2 = _apply_geom(r2.gray_small, best_t) if best_t != "id" else r2.gray_small
     if g2.shape == r1.gray_small.shape:
         s = _ssim(r1.gray_small, g2)
         sz = _ssim_z(r1.gray_small, g2)
         if s >= 0.90 or sz >= 0.985:
             votes.append(True)
             sims.append(max(s, sz))
-            names.append('SSIM' + (f'/ZS{sz:.3f}' if sz >= 0.985 else ''))
+            names.append("SSIM" + (f"/ZS{sz:.3f}" if sz >= 0.985 else ""))
     else:
         s, sz = 0.0, 0.0
 
+    # Independent local evidence for intensity clipping / JPEG shifts.
+    if (
+        names
+        and names[0].startswith("SSIM")
+        and best_geom <= 2 * pthresh
+        and distributed_match(r1.gray_small, g2, clipped=True)
+    ):
+        votes.append(True)
+        sims.append(float(cv2.matchTemplate(r1.gray_small, g2, cv2.TM_CCOEFF_NORMED).item()))
+        names.append("分块NCC")
     if len(votes) < min_votes:
         return None
 
@@ -499,23 +506,38 @@ def verify_pair(r1: ImageRecord, r2: ImageRecord,
         # 同基名不同通道：照常报告，但下调严重程度（也可能是合法的多通道展示）
         conf *= 0.75
 
-    sev = 'critical' if best_geom <= 2 and best_t == 'id' else 'high'
-    if same and sev == 'critical':
-        sev = 'high'
+    sev = "critical" if best_geom <= 2 and best_t == "id" else "high"
+    if same and sev == "critical":
+        sev = "high"
     return CrossMatch(
-        image1=r1.path, image2=r2.path, severity=sev,
+        image1=r1.path,
+        image2=r2.path,
+        severity=sev,
         similarity=round(float(np.mean(sims)), 4),
-        match_type='+'.join(names), confidence=round(conf, 4),
-        details=(f'pHash差异 {best_geom}/256'
-                 + (f'(经{best_t})' if best_t != 'id' else '')
-                 + f', dHash差异 {ident_dh}/256, SSIM {s:.3f}'
-                 + (f', 亮度归一化SSIM {sz:.3f}' if sz >= 0.985 else '')
-                 + ('  [同基名不同通道]' if same else '')),
-        same_channel_base=same, vote_details='+'.join(names))
+        match_type="+".join(names),
+        confidence=round(conf, 4),
+        details=(
+            f"pHash差异 {best_geom}/256"
+            + (f"(经{best_t})" if best_t != "id" else "")
+            + f", dHash差异 {ident_dh}/256, SSIM {s:.3f}"
+            + (f", 亮度归一化SSIM {sz:.3f}" if sz >= 0.985 else "")
+            + ("  [同基名不同通道]" if same else "")
+        ),
+        same_channel_base=same,
+        vote_details="+".join(names),
+    )
 
 
-def _feature_verify(records, pending, min_inliers: float, ncc: float,
-                    max_features: int, workers: int, verbose: bool):
+def _feature_verify(
+    records,
+    pending,
+    min_inliers: float,
+    ncc: float,
+    max_features: int,
+    workers: int,
+    verbose: bool,
+    warn,
+):
     """
     对「哈希投票没通过」的候选做特征级判定（SIFT 匹配 + RANSAC + 纹理 NCC + 退化检测）。
 
@@ -528,13 +550,14 @@ def _feature_verify(records, pending, min_inliers: float, ncc: float,
     """
     from collections import OrderedDict
     from concurrent.futures import ThreadPoolExecutor
+
     from .features import extract_pair_features, match_features
 
     # 特征缓存必须**有上限**：单张图的 desc 是 Nx128 float32（N=3000 时约 1.5MB），
     # 连同灰度图与纹理掩膜约 2.7MB。无上限地缓存所有出现过的图，
-    # 1200 张规模就能把常驻内存顶到 GB 级。这里用 FIFO 淘汰。
+    # 1200 张规模就能把常驻内存顶到 GB 级。这里用 LRU 淘汰。
     cache: "OrderedDict[str, object]" = OrderedDict()
-    cache_cap = 512                      # 常规规模下等同不淘汰；超大目录才兜底
+    cache_cap = 512  # 常规规模下等同不淘汰；超大目录才兜底
     lock = threading.Lock()
 
     def _feat(path):
@@ -555,11 +578,14 @@ def _feature_verify(records, pending, min_inliers: float, ncc: float,
         try:
             fa, fb = _feat(records[i].path), _feat(records[j].path)
             if fa is None or fb is None:
-                return None
-            ms = match_features(fa, fb, min_inliers=int(min_inliers),
-                                ncc_threshold=ncc)
+                raise ValueError("无法重新读取图片")
+            ms = match_features(fa, fb, min_inliers=int(min_inliers), ncc_threshold=ncc)
+            for m in ms:
+                m.a_bbox = original_box(m.a_bbox, fa["shape"], records[i])
+                m.b_bbox = original_box(m.b_bbox, fb["shape"], records[j])
             return (pair, ms)
-        except Exception:
+        except Exception as exc:
+            warn("特征验证", str(exc), f"{records[i].path} ↔ {records[j].path}")
             return None
 
     out = []
@@ -570,28 +596,31 @@ def _feature_verify(records, pending, min_inliers: float, ncc: float,
             if res and res[1]:
                 out.append(res)
     if verbose:
-        print(f'  特征级判定: {len(pending)} 对 → 命中 {len(out)}')
+        print(f"  特征级判定: {len(pending)} 对 → 命中 {len(out)}")
     return out
 
 
-def find_cross_duplicates(records: Sequence[ImageRecord],
-                          phash_threshold: int = 12,
-                          min_votes: int = 2,
-                          verbose: bool = False,
-                          detect_subimage: bool = True,
-                          subimage_threshold: float = 0.85,
-                          detect_edge: bool = True,
-                          edge_threshold: float = 0.55,
-                          max_subimage_pairs: int = 4000,
-                          candidate_threshold: int = 0,
-                          use_bow: bool = True,
-                          bow_min_shared: int = 8,
-                          detect_features: bool = True,
-                          max_feature_pairs: int = 8000,
-                          feature_min_inliers: int = 80,
-                          feature_ncc: float = 0.60,
-                          feature_max_features: int = 1000,
-                          workers: int = 8) -> List[CrossMatch]:
+def find_cross_duplicates(
+    records: Sequence[ImageRecord],
+    phash_threshold: int = 12,
+    min_votes: int = 2,
+    verbose: bool = False,
+    detect_subimage: bool = True,
+    subimage_threshold: float = 0.85,
+    detect_edge: bool = True,
+    edge_threshold: float = 0.55,
+    max_subimage_pairs: int = 4000,
+    candidate_threshold: int = 0,
+    use_bow: bool = True,
+    bow_min_shared: int = 8,
+    detect_features: bool = True,
+    max_feature_pairs: int = 8000,
+    feature_min_inliers: int = 80,
+    feature_ncc: float = 0.60,
+    feature_max_features: int = 1000,
+    workers: int = 8,
+    issues=None,
+) -> List[CrossMatch]:
     """
     candidate_threshold: 候选生成的 pHash 距离上限（0 = 用 phash_threshold*2）。
     单独暴露出来是因为**候选层与判定层的最优阈值不同**：
@@ -609,6 +638,13 @@ def find_cross_duplicates(records: Sequence[ImageRecord],
     """
     if candidate_threshold <= 0:
         candidate_threshold = max(phash_threshold * 2, 40)
+
+    def warn(stage, error, path=""):
+        if issues is not None:
+            issues.append(dict(path=path, stage=stage, error=error))
+        elif verbose:
+            print(stage, path, error)
+
     n = len(records)
     matches: List[CrossMatch] = []
 
@@ -622,11 +658,18 @@ def find_cross_duplicates(records: Sequence[ImageRecord],
             for a in range(len(group)):
                 for b in range(a + 1, len(group)):
                     i, j = group[a], group[b]
-                    matches.append(CrossMatch(
-                        image1=records[i].path, image2=records[j].path,
-                        severity='critical', similarity=1.0, match_type='MD5',
-                        details='文件内容完全相同（MD5 一致）', confidence=1.0,
-                        vote_details='MD5'))
+                    matches.append(
+                        CrossMatch(
+                            image1=records[i].path,
+                            image2=records[j].path,
+                            severity="critical",
+                            similarity=1.0,
+                            match_type="MD5",
+                            details="文件内容完全相同（MD5 一致）",
+                            confidence=1.0,
+                            vote_details="MD5",
+                        )
+                    )
                     exact_pairs.add((i, j))
 
     # 2) 多变换哈希候选（含旋转/翻转）
@@ -634,18 +677,17 @@ def find_cross_duplicates(records: Sequence[ImageRecord],
     cand = {k: v for k, v in cand.items() if k not in exact_pairs}
 
     if verbose:
-        print(f'  多变换哈希候选: {len(cand)} 对 (共 {n} 张, 朴素 {n*(n-1)//2} 对)')
+        print(f"  多变换哈希候选: {len(cand)} 对 (共 {n} 张, 朴素 {n * (n - 1) // 2} 对)")
 
     # 2b) ORB 词袋候选：哈希层对「变换的组合」（裁剪∘旋转、镜像∘任意角旋转）
     #     无能为力 —— 实测把候选阈值从 24 放宽到 64 也只多 1.3% 召回。
     #     ORB 描述子天生抗旋转/缩放，用来补这一类。
     bow_cand = {}
-    if use_bow and n >= 2:
-        bow_cand = bow_candidates([r.bow_keys for r in records],
-                                  min_shared=bow_min_shared)
+    if detect_features and use_bow and n >= 2:
+        bow_cand = bow_candidates([r.bow_keys for r in records], min_shared=bow_min_shared)
         bow_cand = {k: v for k, v in bow_cand.items() if k not in exact_pairs}
         if verbose:
-            print(f'  ORB 词袋候选: {len(bow_cand)} 对 (共享词 >= {bow_min_shared})')
+            print(f"  ORB 词袋候选: {len(bow_cand)} 对 (共享词 >= {bow_min_shared})")
 
     # 3) 投票验证 + 边缘拼接；未通过的候选留到第 3b 步做特征级判定
     reported = set(exact_pairs)
@@ -655,26 +697,32 @@ def find_cross_duplicates(records: Sequence[ImageRecord],
     # 大片白底，SSIM/pHash 也会互相通过投票（实测 2 个误报全部来自这里）。
     # BOW 候选一律交给特征级判定，其内点分离度大得多（真同源 >=135，误报 <=38）。
     hash_pairs = set(cand)
-    for (i, j) in sorted(hash_pairs):
-        m = verify_pair(records[i], records[j],
-                        pthresh=phash_threshold, min_votes=min_votes)
+    for i, j in sorted(hash_pairs):
+        m = verify_pair(records[i], records[j], pthresh=phash_threshold, min_votes=min_votes)
         if m:
             matches.append(m)
             reported.add((i, j))
             continue
-        pending.append((i, j))
+
         if detect_edge:
-            eo = check_edge_overlap(records[i].gray_small, records[j].gray_small,
-                                    edge_threshold)
+            eo = check_edge_overlap(records[i].gray_small, records[j].gray_small, edge_threshold)
             if eo:
                 direction, score, detail = eo
-                matches.append(CrossMatch(
-                    image1=records[i].path, image2=records[j].path,
-                    severity='high' if score > 0.75 else 'medium',
-                    similarity=round(score, 4), match_type=f'疑似{direction}边缘重叠/拼接',
-                    details=detail, confidence=round(score, 4),
-                    vote_details='edge'))
+                matches.append(
+                    CrossMatch(
+                        image1=records[i].path,
+                        image2=records[j].path,
+                        severity="high" if score > 0.75 else "medium",
+                        similarity=round(score, 4),
+                        match_type=f"疑似{direction}边缘重叠/拼接",
+                        details=detail,
+                        confidence=round(score, 4),
+                        vote_details="edge",
+                    )
+                )
                 reported.add((i, j))
+                continue
+        pending.append((i, j))
 
     pending.extend(sorted(set(bow_cand) - hash_pairs))
 
@@ -683,31 +731,49 @@ def find_cross_duplicates(records: Sequence[ImageRecord],
         # 按哈希/共享词证据强弱排序后再截断，避免上限截掉最可能的那些
         def _rank(p):
             return (cand.get(p, 999), -bow_cand.get(p, 0))
+
         pending.sort(key=_rank)
         if len(pending) > max_feature_pairs:
             if verbose:
-                print(f'  特征级候选 {len(pending)} 对，按证据强度取前 {max_feature_pairs}')
+                print(f"  特征级候选 {len(pending)} 对，按证据强度取前 {max_feature_pairs}")
+            warn("特征验证", f"候选超过上限，跳过 {len(pending) - max_feature_pairs} 对")
             pending = pending[:max_feature_pairs]
         # 截断后按图像下标重排：让相邻的候选对共享同一张图，
         # 特征缓存命中率大幅提高（否则小缓存会反复淘汰重算，
         # 实测 1200 张下检测耗时从 18s 涨到 98s）。
         pending.sort(key=lambda p: (p[0], p[1]))
 
-        for (i, j), ms in _feature_verify(records, pending, feature_min_inliers,
-                                          feature_ncc, feature_max_features,
-                                          workers, verbose):
+        for (i, j), ms in _feature_verify(
+            records,
+            pending,
+            feature_min_inliers,
+            feature_ncc,
+            feature_max_features,
+            workers,
+            verbose,
+            warn,
+        ):
             if (i, j) in reported:
                 continue
             best = max(ms, key=lambda r: r.score)
             reported.add((i, j))
-            matches.append(CrossMatch(
-                image1=records[i].path, image2=records[j].path,
-                severity='high' if best.n_inliers >= 40 else 'medium',
-                similarity=round(best.ncc, 4),
-                match_type=f'特征匹配（{best.transform}）',
-                details=(f'RANSAC 内点 {best.n_inliers}，纹理掩膜 NCC {best.ncc:.3f}，'
-                         f'匹配区域占比 {best.meta.get("coverage", 0):.2f}'),
-                confidence=round(best.score, 4), vote_details='feature'))
+            matches.append(
+                CrossMatch(
+                    image1=records[i].path,
+                    image2=records[j].path,
+                    severity="high" if best.n_inliers >= 40 else "medium",
+                    similarity=round(best.ncc, 4),
+                    match_type=f"特征匹配（{best.transform}）",
+                    details=(
+                        f"RANSAC 内点 {best.n_inliers}，纹理掩膜 NCC {best.ncc:.3f}，"
+                        f"匹配区域占比 {best.meta.get('coverage', 0):.2f}"
+                    ),
+                    confidence=round(best.score, 4),
+                    vote_details="feature",
+                    a_bbox=best.a_bbox,
+                    b_bbox=best.b_bbox,
+                )
+            )
 
     # 4) 子图 / 裁剪（整图哈希的天然盲区，需要模板匹配单独兜）
     #    候选用子窗口哈希生成（O(n)），不再按面积比枚举（O(n²)，1200 张图会
@@ -725,27 +791,45 @@ def find_cross_duplicates(records: Sequence[ImageRecord],
             if not (1.25 <= ratio <= 6.0):
                 continue
             big_i, small_i = (i, j) if a1 >= a2 else (j, i)
-            filtered.append((dist, big_i, small_i))
+            filtered.append((dist, big_i, small_i, win))
 
-        filtered.sort()                     # 哈希最接近的先查
+        filtered.sort()  # 哈希最接近的先查
+        if len(filtered) > max_subimage_pairs:
+            warn("裁剪验证", f"候选超过上限，跳过 {len(filtered) - max_subimage_pairs} 对")
         filtered = filtered[:max_subimage_pairs]
         cache = SubimageCache()
         hits = 0
-        for dist, big_i, small_i in filtered:
-            res = check_subimage_arrays(cache.get(records[big_i].path),
-                                        cache.get(records[small_i].path),
-                                        subimage_threshold)
+        for dist, big_i, small_i, win in filtered:
+            big = cache.get(records[big_i].path)
+            small = cache.get(records[small_i].path)
+            if big is None or small is None:
+                warn(
+                    "裁剪验证", "无法重新读取图片", records[big_i if big is None else small_i].path
+                )
+                continue
+            res = check_subimage_arrays(big, small, subimage_threshold, SUB_WINDOWS[win])
             if res:
-                x, y, w, h = res['box']
-                matches.append(CrossMatch(
-                    image1=records[big_i].path, image2=records[small_i].path,
-                    severity='critical', similarity=round(res['score'], 4),
-                    match_type='疑似子图/裁剪',
-                    details=(f"小图匹配到大图位置({x},{y})，缩放比 {res['scale']:.2f}，"
-                             f"相关系数 {res['score']:.3f}"),
-                    confidence=round(res['score'], 4), vote_details='subimage'))
+                box = original_box(res["box"], big.shape, records[big_i])
+                x, y, w, h = box
+                matches.append(
+                    CrossMatch(
+                        image1=records[big_i].path,
+                        image2=records[small_i].path,
+                        severity="critical",
+                        similarity=round(res["score"], 4),
+                        match_type="疑似子图/裁剪",
+                        details=(
+                            f"小图匹配到大图位置({x},{y})，缩放比 {res['scale']:.2f}，"
+                            f"相关系数 {res['score']:.3f}"
+                        ),
+                        confidence=round(res["score"], 4),
+                        vote_details="subimage",
+                        a_bbox=box,
+                        b_bbox=[0, 0, records[small_i].width, records[small_i].height],
+                    )
+                )
                 hits += 1
         if verbose:
-            print(f'  子图/裁剪候选: {len(sub_cands)} → 过滤后 {len(filtered)} 对 → 命中 {hits}')
+            print(f"  子图/裁剪候选: {len(sub_cands)} → 过滤后 {len(filtered)} 对 → 命中 {hits}")
 
     return matches

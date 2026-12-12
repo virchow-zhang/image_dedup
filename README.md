@@ -1,174 +1,77 @@
-# 🔬 科研图片查重工具 v5
+# 科研图片查重 v6
 
-用于检测科研论文中图片重复/复用的工具。**核心能力是检查同一张组图内部
-panel 之间的重叠、复用与复制粘贴** —— 这正是 SCI 组图投稿中最容易被忽略、
-也最常出问题的一类。
+检查论文组图中可能重复使用的 panel、局部复制及跨文件重复。所有图像分析均在本机运行。工具只读取原图，报告中的匹配需要结合原始数据与实验设计复核。
 
-> v5 整合了两条独立开发线（`main` 与 `master`，无共同祖先）的长处：
-> main 线的区域级定位与交互报告，加上 master 线的子图/裁剪、边缘拼接检测。
-> 完整对比与实测数据见 **[COMPARISON.md](COMPARISON.md)**。
-> 旧版保留在 `legacy/`，master 线归档在 tag `archive/master-v3-2026-08`。
+## Windows 快速开始
 
----
+1. 安装 64 位 Python 3.10 或更新版本，建议 3.12，安装时勾选添加至 PATH。
+2. 解压整个目录。把待检查的**图片文件夹**拖到 `图片查重工具.bat` 上。直接双击会扫描脚本所在目录。首次运行如缺少依赖，会联网安装。
+3. 在图片目录查看 `report.html` 和 `report.json`。同名报告会被替换，需要保留历史结果时请另存。若检查不完整，窗口会提示警告，请核对报告时间。
 
-## 快速开始
+## 命令行
 
-### 方法一：双击运行 ⭐
+在解压后的项目根目录运行。三个旧文件名均可启动新版，旧版独立实现保留在 legacy 目录，旧版专用参数请使用旧版脚本。
 
-双击 `图片查重工具.bat` —— 自动检查依赖、扫描当前目录、生成并打开交互式报告。
-
-### 方法二：命令行
-
-```bash
-# 同时做「跨文件查重」和「图内 panel 复用检测」（默认）
-python image_dedup_v4.py D:\my_paper_figures
-
-# 只查同一张组图内部的 panel 复用
-python image_dedup_v4.py D:\my_paper_figures --mode intra
-
-# 只查不同文件之间的重复
-python image_dedup_v4.py D:\my_paper_figures --mode cross
-
-# 指定报告 / JSON 输出
-python image_dedup_v4.py D:\figs --report out.html --json out.json
+```powershell
+python -m pip install -r requirements.txt
+python image_dedup.py "D:\论文图片" --report review.html --json review.json --strict
+python -m dedup "D:\论文图片" --mode intra
+python -m dedup "D:\论文图片" --mode cross --workers 4 --no-thumbnails
+python -m dedup --help
 ```
 
----
-
-## 两类检测任务
-
-| | 跨文件查重 `--mode cross` | 图内复用检测 `--mode intra` |
-|---|---|---|
-| 回答的问题 | 同一张图是否在多个文件里重复出现 | 同一张组图里，两个 panel 是否同源 |
-| 典型场景 | 一图多用、换名重复投稿 | 组图拼接时误用同一张源图、panel 局部重叠、图内复制粘贴 |
-| 方法 | 多变换感知哈希索引 + 结构检测器投票 | 组图 XY-cut 切分 + SIFT 自匹配 + 迭代 RANSAC + NCC 验证 |
-| 输出 | 文件对 + 相似度 + 置信度 | **区域坐标对** + 变换类型 + 区域归属 panel |
-
-### 能识别的变换
-
-精确复制、JPEG 重压缩、亮度/对比度/gamma 调整、加噪、缩放、
-**旋转 90°/180°、水平/垂直镜像**、**子图/裁剪**、**边缘重叠/拼接**、
-panel 部分重叠、panel 内复制粘贴。
-
-### 检测层
-
-| 层 | 用途 |
+| 选项 | 用途 |
 |---|---|
-| MD5 | 文件完全相同 |
-| 多变换感知哈希索引 | pHash/dHash + 6 种几何变换统一进主索引，候选生成向量化 |
-| 结构投票 | pHash / dHash / SSIM（含亮度归一化 SSIM） |
-| 子窗口哈希 | **可扩展地**生成裁剪候选（O(n)，替代 O(n²) 面积比枚举） |
-| 子图/裁剪 | 三级金字塔 `matchTemplate` 由粗到精，TM_CCOEFF_NORMED 抗亮度调整 |
-| 边缘重叠/拼接 | Canny 边缘掩膜 IoU + NCC，检测「切开重拼」 |
-| 图内复用 | 组图 XY-cut 切分 + SIFT 自匹配 + 迭代 RANSAC + 一致性验证 + 退化检测 |
+| --mode both / intra / cross | 默认同时分析，另两项为仅图内、仅跨文件 |
+| --report PATH | 默认写入扫描目录的 image_dedup_v6_report.html |
+| --json PATH | 另存结构化结果、运行参数、分阶段计数和警告 |
+| --no-thumbnails | 生成无图片的 HTML，仍含文件路径和匹配信息 |
+| --no-report --json PATH | 仅输出 JSON |
+| --strict | 存在扫描警告时退出码为 2。正常完成为 0，是否命中另看报告。参数错误也可能返回 2 |
+| --no-features / --no-bow | 关闭跨文件特征验证或仅关闭 ORB 候选，可能漏掉组合变换 |
+| --no-subimage / --no-edge | 关闭裁剪或边缘验证 |
+| --min-inliers / --ncc-threshold | 图内 SIFT 最少内点数与 NCC 下限，默认 14 与 0.55。整块 panel 独立验证至少要求 0.95 |
+| --hash-threshold / --min-votes | 结构验证距离和最低票数，默认 12 与 2 |
 
----
+## 如何复核
 
-## 交互式报告
+- 先看警告。打不开的文件、超过验证上限的候选、生成失败的预览都会影响结果。未检出无法排除复用。
+- 查看图内蓝框和橙框，使用缩放、隐藏区域、闪烁对比核对纹理。闪烁图按预览框缩放，未反向配准旋转或镜像。panel 编号从 0 开始。
+- 跨文件特征和裁剪命中以橙框提示位置。JSON 中 a_bbox、b_bbox 为 EXIF 方向校正后各图的 [左, 上, 宽, 高] 像素坐标，非定位型结果为空。
+- 证据分、复核优先级均为启发式。panel_ncc 以分块相关性评估，内点数 0 表示未使用 RANSAC。相似的坐标轴、条带背景和重复纹理可能误报。同视野多通道、合法复用的对照需要人工判断。
+- 报告内含路径，带预览的 HTML 还包含图片内容。分享前请检查隐私。预览为压缩图，16 位单通道数据按百分位拉伸，勿用于定量分析。
 
-运行后生成自包含的 `report.html`（图片内嵌，无外部依赖，双击即可离线打开）：
+## 能力边界
 
-- **SVG 覆盖层标注**：A 区（蓝实线）/ B 区（橙虚线）/ 自动切分出的 panel 边界（灰点线），
-  缩放时框线保持锐利
-- **滚轮缩放 + 拖拽平移**：可直接放大到原始分辨率查看细节
-- **原始分辨率裁剪对照**：A/B 两处内容并排显示
-- **闪烁对比**：同一位置交替显示 A/B 内容 —— 同源时几乎看不出切换，是最直观的判据
-- 按文件名搜索、按严重程度过滤
+支持 Pillow 可解码的 PNG、JPEG、BMP、TIFF、GIF、WebP 等。多页或动画只取第一帧。未提供全切片、Z-stack、多通道逐层解析，SVS 等专用格式可能无法读取。超大图建议预先导出待检查的视野。图内分析会读取完整图像。整块补检覆盖尺寸相近的平移、180° 旋转和水平或垂直镜像，其他变换依赖局部特征。大规模候选比较仍有二次复杂度。
 
----
+## 本次验证
 
-## 命令行参数
+基于 main 提交 74bcd40。Linux、Python 3.12.16、NumPy 2.3.5、OpenCV 5.1、Pillow 13，8 个工作线程。同一批合成数据各跑一次，计时不含生成报告。开发中使用了这些样本调整判定，不能据此推断真实投稿图片的准确率。
 
-| 参数 | 说明 | 默认值 |
-|---|---|---|
-| `directory` | 要扫描的目录 | 当前目录 |
-| `--mode` | `cross` / `intra` / `both` | `both` |
-| `--report PATH` | HTML 报告输出路径 | `<目录>/image_dedup_v4_report.html` |
-| `--json PATH` | JSON 结果输出路径 | 不输出 |
-| `--workers N` | 并行线程数 | CPU 核数（上限 16） |
-| `--hash-threshold N` | pHash 差异阈值（256 位），越小越严格 | 12 |
-| `--min-votes N` | 跨文件：至少几种结构检测器通过 | 2 |
-| `--min-inliers N` | 图内：RANSAC 最少内点数 | 14 |
-| `--ncc-threshold F` | 图内：归一化互相关验证阈值 | 0.55 |
-| `--no-subimage` | 关闭子图/裁剪检测 | - |
-| `--subimage-threshold F` | 子图/裁剪相关系数阈值 | 0.85 |
-| `--no-edge` | 关闭边缘重叠/拼接检测 | - |
-| `--no-features` | 关闭跨图特征级判定（更快更省内存，但漏掉变换叠加类复用） | - |
-| `--no-bow` | 关闭 ORB 词袋候选 | - |
-| `--edge-threshold F` | 边缘重叠得分阈值 | 0.55 |
-| `--no-thumbnails` | 报告不内嵌图片（文件更小） | - |
+| 合成测试 | 原版 v5 | v6 |
+|---|---:|---:|
+| 120 张跨文件，命中 / 真值 | 23/24 | 24/24 |
+| 1,200 张跨文件，命中 / 真值 | 195/200 | 198/200 |
+| 1,200 张跨文件，误报 | 0 | 0 |
+| 1,200 张跨文件，单次耗时 | 11.95 s | 11.07 s |
+| 20 张含复用组图，检出组图 | 16/20 | 18/20 |
+| 区域命中 / 误报 / 漏报 | 13 / 3 / 7 | 16 / 2 / 4 |
+| 图内区域 F1 | 0.7222 | 0.8421 |
+| 120 张跨文件加 20 张组图，单次耗时 | 5.23 s | 5.89 s |
 
----
+另用独立随机种子生成 30 张无刻意复用的六联图，v6 标记了 1 张柱状图。大规模集仍漏掉 2 对调亮的 blot。原始统计见 [bench/v6](bench/v6)。基线 JSON 中 v4 是原仓库运行 v5 引擎的适配器名称。历史比较见 [COMPARISON.md](COMPARISON.md)。
 
-## 性能
-
-| 规模 | v2 | main-v3 | v4 | **v5** |
-|---|---|---|---|---|
-| 120 张 总耗时 | 6.8 s | 3.7 s | 4.4 s | **6.4 s** |
-| 120 张 峰值内存 | 265 MB | **58 MB** | 81 MB | 252 MB |
-| 1200 张 总耗时 | 24.2 s | **3.2 s** | 6.2 s | 11.8 s |
-| 1200 张 峰值内存 | 410 MB | 86 MB | **94 MB** | 313 MB |
-
-v5 比 v3 慢，是因为多做了三层：**子图/裁剪**、**边缘拼接**、**跨图特征级判定**。
-换来 1200 张上跨文件 F1 **0.904 → 0.987**，且在 master 自带基准上 F1 **0.926**
-（超过 master 那条线的 0.902）。若确定数据不涉及「变换叠加」类复用，
-可用 `--no-features` 退到 v4 行为（1200 张约 6 s / 94 MB）。
-
-加速主要来自把「逐对 Python 调用」改成「numpy 分块矩阵运算」，而非换语言；
-评估过程见 COMPARISON.md 第 6 节。
-
----
-
-## 基准测试
+### 复现
 
 ```bash
-python bench/gen_dataset.py --out bench/data --clean          # 生成带真值的数据集
-python bench/run_bench.py --detector v3 --out bench/results/v3.json
-python bench/show_result.py bench/results/v3.json             # 看明细
-python bench/compare.py --results <旧.json> <新.json>          # 多维对比表
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python bench/gen_dataset.py --out bench/data
+python bench/run_bench.py --detector v6 --data bench/data --out bench/results/check.json
+python bench/gen_dataset.py --out bench/data_scale --cross-cases 200 --cross-negatives 4 --intra-figures 0
+python bench/run_bench.py --detector v6 --data bench/data_scale --out bench/results/scale.json
+python bench/negative_controls.py
 ```
 
-数据集的每个 case 都注入了**已知的**变换类型与**精确的区域坐标**，
-因此既能算准确率/召回，也能算定位 IoU。
-
----
-
-## 环境要求
-
-- Python 3.8+
-- `pip install -r requirements.txt`（opencv-python / numpy / Pillow）
-
-## 支持的图片格式
-
-JPEG、PNG、BMP、TIFF、GIF、WebP，以及科研格式 `.svs` / `.ndpi` / `.vsi`。
-
-## 目录结构
-
-```
-image_dedup_v4.py        # 入口
-dedup/
-  crossfile.py           # 跨文件查重（向量化哈希 + 投票 + 候选编排）
-  subimage.py            # 子图/裁剪（金字塔模板匹配 + 子窗口哈希候选）
-  edge_overlap.py        # 边缘重叠/拼接
-  features.py            # 图内区域匹配核心（SIFT + 迭代 RANSAC + 验证）
-  panels.py              # 组图 panel 切分（递归 XY-cut）
-  report.py              # 交互式 HTML 报告
-  cli.py                 # 命令行
-bench/                   # 基准数据集生成 / 评测 / 对比 / 诊断
-legacy/v1, legacy/v2     # 旧版备份（可直接运行对照）
-```
-
-`master` 那条独立开发线归档在 tag `archive/master-v3-2026-08`，取法：
-
-```bash
-git worktree add ../image_dedup_master archive/master-v3-2026-08
-```
-
-## 许可证
-
-MIT License
-
-## 致谢
-
-- 优化思路参考 [xImageDuplicateChecker](https://github.com/ayumilove/xImageDuplicateChecker) (MIT)
-- 图内复制检测方法参考 Amerini 等 *A SIFT-based forensic method for copy-move attack detection*
+复测基线请在 74bcd40 的独立工作树使用原版 bench/run_bench.py、--detector v4 和相同数据绝对路径。Windows 上如需自行构建 EXE，安装 PyInstaller 后运行 python build_exe.py。

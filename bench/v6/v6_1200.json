@@ -1,0 +1,159 @@
+{
+ "detector": "v6",
+ "label": "v6",
+ "data": "/tmp/large",
+ "wall_s": 11.07,
+ "timings": {
+  "load_s": 5.15,
+  "detect_s": 5.8,
+  "intra_s": 0.0,
+  "total_s": 10.95
+ },
+ "memory": {
+  "rss_start_mb": 52.9,
+  "rss_peak_mb": 436.8
+ },
+ "n_images": 1200,
+ "error": null,
+ "cross": {
+  "overall": {
+   "tp": 198,
+   "fp": 0,
+   "fn": 2,
+   "precision": 1.0,
+   "recall": 0.99,
+   "f1": 0.995
+  },
+  "by_transform": {
+   "brightness": {
+    "hit": 12,
+    "total": 14,
+    "recall": 0.857
+   },
+   "contrast": {
+    "hit": 14,
+    "total": 14,
+    "recall": 1.0
+   },
+   "crop60": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "crop80": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "exact": {
+    "hit": 14,
+    "total": 14,
+    "recall": 1.0
+   },
+   "flipH": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "flipV": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "gamma": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "jpeg55": {
+    "hit": 14,
+    "total": 14,
+    "recall": 1.0
+   },
+   "noise": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "recompress": {
+    "hit": 14,
+    "total": 14,
+    "recall": 1.0
+   },
+   "rot180": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "rot90": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "scale075": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   },
+   "scale150": {
+    "hit": 13,
+    "total": 13,
+    "recall": 1.0
+   }
+  },
+  "by_naming": {
+   "channel_alias": {
+    "hit": 50,
+    "total": 50,
+    "recall": 1.0
+   },
+   "renamed": {
+    "hit": 50,
+    "total": 50,
+    "recall": 1.0
+   },
+   "same_base": {
+    "hit": 98,
+    "total": 100,
+    "recall": 0.98
+   }
+  },
+  "missed_positives": [
+   {
+    "transform": "brightness",
+    "naming": "same_base",
+    "a": "blot_cond3_1.jpg",
+    "b": "blot_cond3_1_rep.jpg"
+   },
+   {
+    "transform": "brightness",
+    "naming": "same_base",
+    "a": "blot_cond3_1.jpg",
+    "b": "blot_cond3_1_rep.jpg"
+   }
+  ],
+  "false_positives": []
+ },
+ "intra": {
+  "region": {
+   "tp": 0,
+   "fp": 0,
+   "fn": 0,
+   "precision": 0.0,
+   "recall": 0.0,
+   "f1": 0.0
+  },
+  "figure": {
+   "tp": 0,
+   "fp": 0,
+   "fn": 0,
+   "precision": 0.0,
+   "recall": 0.0,
+   "f1": 0.0
+  },
+  "mean_iou": 0.0,
+  "median_center_err_px": null,
+  "by_relation": {},
+  "capability": true
+ }
+}

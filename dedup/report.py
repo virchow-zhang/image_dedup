@@ -14,31 +14,32 @@
 
 import base64
 import html
-import json
-import os
 from typing import Dict, List, Optional
 
 import cv2
 import numpy as np
 
-MAX_VIEW_PX = 1400      # 报告内嵌原图的最长边
-MAX_CROP_PX = 460       # 区域裁剪图的最长边
+from .imaging import decode
+from .output import atomic_text
 
-SEVERITY_LABEL = {'critical': '严重', 'high': '高风险', 'medium': '中等', 'low': '低'}
-SEVERITY_COLOR = {'critical': '#e5484d', 'high': '#f76b15',
-                  'medium': '#e8b931', 'low': '#46a758'}
+MAX_VIEW_PX = 1400  # 报告内嵌原图的最长边
+MAX_CROP_PX = 460  # 区域裁剪图的最长边
+
+SEVERITY_LABEL = {"critical": "严重", "high": "高风险", "medium": "中等", "low": "低"}
+SEVERITY_COLOR = {"critical": "#e5484d", "high": "#f76b15", "medium": "#e8b931", "low": "#46a758"}
 
 
 def _b64_png(img: np.ndarray, max_dim: int) -> str:
     h, w = img.shape[:2]
     if max(h, w) > max_dim:
         s = max_dim / max(h, w)
-        img = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))),
-                         interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        img = cv2.resize(
+            img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA
+        )
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
     if not ok:
-        return ''
-    return 'data:image/jpeg;base64,' + base64.b64encode(buf.tobytes()).decode('ascii')
+        return ""
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
 
 
 def _crop(img: np.ndarray, box: List[int]) -> np.ndarray:
@@ -52,56 +53,76 @@ def _crop(img: np.ndarray, box: List[int]) -> np.ndarray:
 
 
 def build_intra_item(figure_path: str, finding, panels=None) -> Optional[dict]:
-    img = cv2.imread(figure_path)
+    img = decode(figure_path, color=True)[0]
     if img is None:
         return None
     H, W = img.shape[:2]
     scale = min(1.0, MAX_VIEW_PX / max(H, W))
-    view = cv2.resize(img, (int(W * scale), int(H * scale)),
-                      interpolation=cv2.INTER_AREA) if scale < 1 else img
+    view = (
+        cv2.resize(
+            img, (max(1, int(W * scale)), max(1, int(H * scale))), interpolation=cv2.INTER_AREA
+        )
+        if scale < 1
+        else img
+    )
 
-    a, b = finding['a_bbox'], finding['b_bbox']
+    a, b = finding["a_bbox"], finding["b_bbox"]
     item = {
-        'kind': 'intra',
-        'figure': figure_path,
-        'name': os.path.basename(figure_path),
-        'image': _b64_png(view, MAX_VIEW_PX),
-        'w': int(view.shape[1]), 'h': int(view.shape[0]),
-        'ow': int(W), 'oh': int(H),
-        'scale': round(scale, 6),
-        'a': [round(v * scale, 2) for v in a],
-        'b': [round(v * scale, 2) for v in b],
-        'crop_a': _b64_png(_crop(img, a), MAX_CROP_PX),
-        'crop_b': _b64_png(_crop(img, b), MAX_CROP_PX),
-        'transform': finding.get('transform', ''),
-        'ncc': finding.get('ncc', 0),
-        'n_inliers': finding.get('n_inliers', 0),
-        'score': finding.get('score', 0),
-        'panel_a': finding.get('a_panel'),
-        'panel_b': finding.get('b_panel'),
+        "kind": "intra",
+        "method": finding.get("method", "SIFT"),
+        "figure": figure_path,
+        "name": figure_path,
+        "image": _b64_png(view, MAX_VIEW_PX),
+        "w": int(view.shape[1]),
+        "h": int(view.shape[0]),
+        "ow": int(W),
+        "oh": int(H),
+        "scale": round(scale, 6),
+        "a": [round(v * scale, 2) for v in a],
+        "b": [round(v * scale, 2) for v in b],
+        "crop_a": _b64_png(_crop(img, a), MAX_CROP_PX),
+        "crop_b": _b64_png(_crop(img, b), MAX_CROP_PX),
+        "transform": finding.get("transform", ""),
+        "ncc": finding.get("ncc", 0),
+        "n_inliers": finding.get("n_inliers", 0),
+        "score": finding.get("score", 0),
+        "panel_a": finding.get("a_panel"),
+        "panel_b": finding.get("b_panel"),
     }
     if panels:
-        item['panels'] = [[int(p.x), int(p.y), int(p.w), int(p.h)] for p in panels]
-        item['panel_scale'] = round(scale, 6)
+        item["panels"] = [[int(p.x), int(p.y), int(p.w), int(p.h)] for p in panels]
+        item["panel_scale"] = round(scale, 6)
     return item
 
 
-def build_cross_item(match, rel_root: str = '') -> Optional[dict]:
-    img1 = cv2.imread(match.image1)
-    img2 = cv2.imread(match.image2)
-    if img1 is None or img2 is None:
-        return None
+def build_cross_item(match, rel_root: str = "") -> Optional[dict]:
+    def preview(path, box):
+        img, (width, height) = decode(path, MAX_VIEW_PX, color=True)
+        if box:
+            img = img.copy()
+            x, y, w, h = box
+            sx, sy = img.shape[1] / width, img.shape[0] / height
+            cv2.rectangle(
+                img,
+                (round(x * sx), round(y * sy)),
+                (round((x + w) * sx) - 1, round((y + h) * sy) - 1),
+                (10, 150, 255),
+                3,
+            )
+        return _b64_png(img, MAX_VIEW_PX)
+
     return {
-        'kind': 'cross',
-        'name': f'{os.path.basename(match.image1)}  ↔  {os.path.basename(match.image2)}',
-        'image1': _b64_png(img1, MAX_VIEW_PX),
-        'image2': _b64_png(img2, MAX_VIEW_PX),
-        'path1': match.image1, 'path2': match.image2,
-        'severity': match.severity,
-        'similarity': match.similarity,
-        'confidence': match.confidence,
-        'match_type': match.match_type,
-        'details': match.details,
+        "kind": "cross",
+        "name": f"{match.image1} ↔ {match.image2}",
+        "image1": preview(match.image1, getattr(match, "a_bbox", None)),
+        "image2": preview(match.image2, getattr(match, "b_bbox", None)),
+        "path1": match.image1,
+        "path2": match.image2,
+        "severity": match.severity,
+        "similarity": match.similarity,
+        "confidence": match.confidence,
+        "match_type": match.match_type,
+        "details": match.details,
     }
 
 
@@ -129,7 +150,7 @@ main{padding:18px 22px 60px;max-width:1500px;margin:0 auto}
 .card>.hd{display:flex;gap:12px;align-items:center;padding:12px 16px;
       border-bottom:1px solid var(--line);flex-wrap:wrap}
 .tag{border-radius:6px;padding:2px 9px;font-size:12px;font-weight:600;color:#fff}
-.tname{font-weight:600}
+.tname{font-weight:600;overflow-wrap:anywhere}.lbl,main{overflow-wrap:anywhere}
 .meta{color:var(--dim);font-size:12.5px}
 .hd .sp{flex:1}
 button{background:#222733;border:1px solid var(--line);color:var(--fg);
@@ -159,7 +180,7 @@ button.on{background:var(--a);border-color:var(--a);color:#fff}
 .side{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .blink{position:relative;display:inline-block;line-height:0}
 .blink img{max-width:100%;display:block;border-radius:6px}
-.blink img.b{position:absolute;inset:0}
+.blink img.b{position:absolute;inset:0;width:100%;height:100%;visibility:hidden}
 .empty{color:var(--dim);text-align:center;padding:60px}
 .legend{display:flex;gap:14px;font-size:12.5px;color:var(--dim);flex-wrap:wrap}
 .legend i{display:inline-block;width:20px;height:0;border-top:3px solid;
@@ -222,9 +243,9 @@ function makeBlink(root){
   if(!a || !b) return;
   let on = false, timer = null;
   const btn = root.closest('.body').querySelector('button[data-blink]');
-  function step(){ on = !on; a.style.visibility = on ? 'hidden' : 'visible'; }
+  function step(){ on = !on; b.style.visibility = on ? 'visible' : 'hidden'; }
   if(btn) btn.addEventListener('click', () => {
-    if(timer){ clearInterval(timer); timer = null; a.style.visibility='visible';
+    if(timer){ clearInterval(timer); timer = null; b.style.visibility='hidden';
                btn.classList.remove('on'); btn.textContent='闪烁对比'; }
     else { timer = setInterval(step, 600); btn.classList.add('on');
            btn.textContent='停止闪烁'; }
@@ -277,33 +298,46 @@ def _rects(a, b, panels, pscale) -> str:
     out = []
     if panels:
         for p in panels:
-            out.append(f'<rect class="prect" x="{p[0]*pscale:.1f}" y="{p[1]*pscale:.1f}" '
-                       f'width="{p[2]*pscale:.1f}" height="{p[3]*pscale:.1f}"/>')
-    for box, cls in ((a, 'recta'), (b, 'rectb')):
-        out.append(f'<rect class="{cls}" rx="3" x="{box[0]:.1f}" y="{box[1]:.1f}" '
-                   f'width="{box[2]:.1f}" height="{box[3]:.1f}"/>')
-    return ''.join(out)
+            out.append(
+                f'<rect class="prect" x="{p[0] * pscale:.1f}" y="{p[1] * pscale:.1f}" '
+                f'width="{p[2] * pscale:.1f}" height="{p[3] * pscale:.1f}"/>'
+            )
+    for box, cls in ((a, "recta"), (b, "rectb")):
+        out.append(
+            f'<rect class="{cls}" rx="3" x="{box[0]:.1f}" y="{box[1]:.1f}" '
+            f'width="{box[2]:.1f}" height="{box[3]:.1f}"/>'
+        )
+    return "".join(out)
 
 
 def _intra_card(it: dict) -> str:
-    shapes = _rects(it['a'], it['b'], it.get('panels'), it.get('panel_scale', 1.0))
-    viewer = (_VIEWER.replace('__IMG__', it['image'])
-                      .replace('__IW__', str(it['w'])).replace('__IH__', str(it['h']))
-                      .replace('__SHAPES__', shapes))
-    pa, pb = it.get('panel_a'), it.get('panel_b')
-    where = ''
+    severity = "medium" if it.get("score", 1) < 0.5 else "high"
+    method = (
+        "整块 panel · 分块相关验证"
+        if it.get("method") == "panel_ncc"
+        else f"SIFT · 内点 {it['n_inliers']}"
+    )
+    shapes = _rects(it["a"], it["b"], it.get("panels"), it.get("panel_scale", 1.0))
+    viewer = (
+        _VIEWER.replace("__IMG__", it["image"])
+        .replace("__IW__", str(it["w"]))
+        .replace("__IH__", str(it["h"]))
+        .replace("__SHAPES__", shapes)
+    )
+    pa, pb = it.get("panel_a"), it.get("panel_b")
+    where = ""
     if pa is not None and pb is not None:
         where = f'<span class="meta">区域归属: P{pa} ↔ P{pb}</span>'
     return f"""
-<div class="card" data-name="{html.escape(it['name'])}" data-sev="critical">
+<div class="card" data-name="{html.escape(it["name"])}" data-sev="{severity}">
   <div class="hd">
-    <span class="tag" style="background:{SEVERITY_COLOR['critical']}">图内复用</span>
-    <span class="tname">{html.escape(it['name'])}</span>
-    <span class="meta">变换: {html.escape(str(it['transform']))} · 
-      相似度 {it['ncc']:.3f} · 内点 {it['n_inliers']}</span>
+    <span class="tag" style="background:{SEVERITY_COLOR[severity]}">图内线索</span>
+    <span class="tname">{html.escape(it["name"])}</span>
+    <span class="meta">变换: {html.escape(str(it["transform"]))} ·
+      相似度 {it["ncc"]:.3f} · {method}</span>
     {where}
     <span class="sp"></span>
-    <span class="meta">原图 {it['ow']}×{it['oh']}</span>
+    <span class="meta">原图 {it["ow"]}×{it["oh"]}</span>
   </div>
   <div class="body">
     <div class="legend">
@@ -313,40 +347,40 @@ def _intra_card(it: dict) -> str:
     </div>
     {viewer}
     <div class="pair">
-      <div class="box"><div class="lbl">A 区（原始分辨率裁剪）</div>
-        <img src="{it['crop_a']}"></div>
-      <div class="box"><div class="lbl">B 区（原始分辨率裁剪）</div>
-        <img src="{it['crop_b']}"></div>
+      <div class="box"><div class="lbl">A 区（局部预览）</div>
+        <img src="{it["crop_a"]}"></div>
+      <div class="box"><div class="lbl">B 区（局部预览）</div>
+        <img src="{it["crop_b"]}"></div>
     </div>
     <div style="margin-top:12px">
       <button data-blink>闪烁对比</button>
-      <span class="meta">（在同一位置交替显示 A/B 两处内容，同源时几乎看不出切换）</span>
+      <span class="meta">（在同一位置交替显示 A/B 两处内容，旋转和镜像未自动配准）</span>
     </div>
     <div class="blink" style="margin-top:8px;max-width:{MAX_CROP_PX}px">
-      <img class="a" src="{it['crop_a']}">
-      <img class="b" src="{it['crop_b']}">
+      <img class="a" src="{it["crop_a"]}">
+      <img class="b" src="{it["crop_b"]}">
     </div>
   </div>
 </div>"""
 
 
 def _cross_card(it: dict) -> str:
-    color = SEVERITY_COLOR.get(it['severity'], '#888')
+    color = SEVERITY_COLOR.get(it["severity"], "#888")
     return f"""
-<div class="card" data-name="{html.escape(it['name'])}" data-sev="{it['severity']}">
+<div class="card" data-name="{html.escape(it["name"])}" data-sev="{it["severity"]}">
   <div class="hd">
-    <span class="tag" style="background:{color}">{SEVERITY_LABEL.get(it['severity'], '?')}</span>
-    <span class="tname">{html.escape(it['name'])}</span>
-    <span class="meta">{html.escape(it['match_type'])} · 相似度 {it['similarity']*100:.1f}% ·
-      置信度 {it['confidence']*100:.1f}%</span>
+    <span class="tag" style="background:{color}">{SEVERITY_LABEL.get(it["severity"], "?")}</span>
+    <span class="tname">{html.escape(it["name"])}</span>
+    <span class="meta">{html.escape(it["match_type"])} · 相似度 {it["similarity"] * 100:.1f}% ·
+      证据分 {it["confidence"] * 100:.1f}%</span>
   </div>
   <div class="body">
-    <div class="meta" style="margin-bottom:8px">{html.escape(it['details'])}</div>
+    <div class="meta" style="margin-bottom:8px">{html.escape(it["details"])}</div>
     <div class="side">
-      <div class="box"><div class="lbl">{html.escape(os.path.basename(it['path1']))}</div>
-        <img src="{it['image1']}"></div>
-      <div class="box"><div class="lbl">{html.escape(os.path.basename(it['path2']))}</div>
-        <img src="{it['image2']}"></div>
+      <div class="box"><div class="lbl">{html.escape(it["path1"])}</div>
+        <img src="{it["image1"]}"></div>
+      <div class="box"><div class="lbl">{html.escape(it["path2"])}</div>
+        <img src="{it["image2"]}"></div>
     </div>
   </div>
 </div>"""
@@ -355,19 +389,66 @@ def _cross_card(it: dict) -> str:
 # ---------------------------------------------------------------- 组装
 
 
-def generate_report(intra_items: List[dict], cross_items: List[dict],
-                    output_path: str, meta: Dict = None) -> str:
+def generate_report(
+    intra_items: List[dict], cross_items: List[dict], output_path: str, meta: Dict = None
+) -> str:
     meta = meta or {}
-    # 图内复用放在最前：这是 v3 的核心新能力，也是最容易被人眼忽略的一类问题
-    cards = ''.join(_intra_card(i) for i in intra_items) + \
-            ''.join(_cross_card(i) for i in cross_items)
-    if not cards:
-        cards = '<div class="empty">未发现可疑重复。</div>'
 
-    n_intra = len(intra_items)
-    n_cross = len(cross_items)
-    sev_opts = ''.join(f'<option value="{k}">{v}</option>'
-                       for k, v in SEVERITY_LABEL.items())
+    def cards():
+        for item in intra_items:
+            yield _intra_card(item)
+        for item in cross_items:
+            yield _cross_card(item)
+
+    return _write(output_path, meta, len(intra_items), len(cross_items), cards())
+
+
+def _text_card(name, severity, detail):
+    name = html.escape(name)
+    return (
+        f'<section class="card" data-name="{name}" data-sev="{severity}">'
+        f'<div class="hd">{name}</div><div class="body">{html.escape(detail)}</div></section>'
+    )
+
+
+def write_review(path, meta, intra, cross, previews):
+    def render(name, severity, detail, build):
+        if previews:
+            try:
+                return build()
+            except Exception as exc:
+                meta["issues"].append(dict(path=name, stage="预览", error=str(exc)))
+        return _text_card(name, severity, detail)
+
+    def cards():
+        for row in intra:
+            for f in row["findings"]:
+                detail = (
+                    f"{f['method']} · {f['transform']} · NCC {f['ncc']:.3f} · "
+                    f"A {f['a_bbox']} ↔ B {f['b_bbox']}"
+                )
+                yield render(
+                    row["path"],
+                    "medium" if f["score"] < 0.5 else "high",
+                    detail,
+                    lambda: _intra_card(build_intra_item(row["path"], f, row["panels"])),
+                )
+        for m in cross:
+            yield render(
+                f"{m.image1} ↔ {m.image2}",
+                m.severity,
+                m.match_type + " · " + m.details,
+                lambda: _cross_card(build_cross_item(m)),
+            )
+
+    return _write(path, meta, sum(len(row["findings"]) for row in intra), len(cross), cards())
+
+
+def _write(output_path, meta, n_intra, n_cross, cards):
+    mode = meta.get("options", {}).get("mode", "both")
+    cross_count = "未运行" if mode == "intra" else f"{n_cross} 对"
+    intra_count = "未运行" if mode == "cross" else f"{n_intra} 处"
+    sev_opts = "".join(f'<option value="{k}">{v}</option>' for k, v in SEVERITY_LABEL.items())
 
     doc = f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -375,23 +456,41 @@ def generate_report(intra_items: List[dict], cross_items: List[dict],
 <body>
 <header>
   <h1>🔬 科研图片查重报告</h1>
-  <div class="sub">{html.escape(str(meta.get('directory', '')))} ·
-      扫描 {meta.get('n_images', 0)} 张 · 耗时 {meta.get('elapsed', 0)}s</div>
+  <div class="sub">{html.escape(str(meta.get("directory", "")))} ·
+      已分析 {meta.get("n_images", 0)} 张 · 耗时 {meta.get("elapsed", 0)}s</div>
   <div class="stats">
-    <span class="chip">图内复用/重叠 <b>{n_intra}</b> 处</span>
-    <span class="chip">跨文件重复 <b>{n_cross}</b> 对</span>
+    <span class="chip">图内线索 <b>{intra_count}</b></span>
+    <span class="chip">跨文件线索 <b>{cross_count}</b></span>
     <span class="chip">当前显示 <b id="shown">{n_intra + n_cross}</b></span>
   </div>
   <div class="toolbar">
-    <input type="search" id="q" placeholder="按文件名过滤…" style="min-width:240px">
-    <select id="sev"><option value="">全部严重程度</option>{sev_opts}</select>
+    <input type="search" id="q" placeholder="按路径过滤…" style="min-width:240px">
+    <select id="sev"><option value="">全部复核优先级</option>{sev_opts}</select>
   </div>
 </header>
-<main>{cards}</main>
-<script>{_JS}</script>
-</body></html>"""
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with open(output_path, 'w', encoding='utf-8') as f:
+<main>
+<p>仅用于人工复核。证据分不代表概率。橙框标出跨文件局部匹配，坐标为左上角 x、y、宽、高。多页文件仅检查首帧。</p>
+<div id="status"></div>"""
+    with atomic_text(output_path) as f:
         f.write(doc)
+        for card in cards:
+            f.write(card)
+        issues = meta.get("issues", [])
+        if issues:
+            f.write(
+                f'<details open id="warnings" style="color:#ffba76"><summary>检查不完整 · {len(issues)} 条警告</summary>'
+            )
+            for issue in issues:
+                f.write(
+                    "<div>"
+                    + html.escape(f"{issue['stage']} · {issue['path']} · {issue['error']}")
+                    + "</div>"
+                )
+            f.write("</details>")
+        if not n_intra + n_cross:
+            f.write('<div class="empty">已完成的检查未发现可疑重复。</div>')
+        f.write(f"""</main><script>
+const warnings = document.getElementById('warnings');
+if(warnings) document.getElementById('status').append(warnings);
+{_JS}</script></body></html>""")
     return output_path

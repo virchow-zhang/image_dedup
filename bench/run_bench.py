@@ -128,10 +128,7 @@ def run_v3(data_dir: Path, workers: int = 8, **kw):
     import psutil
     sys.path.insert(0, str(REPO))
     from dedup.crossfile import find_cross_duplicates, scan_directory
-    from dedup.features import find_region_matches
-    from dedup.panels import segment_panels
-
-    import cv2
+    from dedup.cli import analyze_intra
 
     proc = psutil.Process()
     mem0 = proc.memory_info().rss
@@ -144,7 +141,7 @@ def run_v3(data_dir: Path, workers: int = 8, **kw):
 
     t1 = time.perf_counter()
     matches = find_cross_duplicates(
-        recs,
+        recs, workers=workers,
         candidate_threshold=int(os.environ.get('DEDUP_CAND_TH', '0')),
         feature_min_inliers=int(os.environ.get('DEDUP_FMIN', '80')),
         feature_ncc=float(os.environ.get('DEDUP_FNCC', '0.60')),
@@ -168,29 +165,9 @@ def run_v3(data_dir: Path, workers: int = 8, **kw):
     # ---- 图内 panel 复用 ----
     t2 = time.perf_counter()
     findings = []
-    for fig in sorted((data_dir / 'intra').glob('*')):
-        if not fig.is_file():
-            continue
-        img = cv2.imread(str(fig))
-        if img is None:
-            continue
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        panels = segment_panels(img)
-
-        def _panel_of(bbox):
-            cx, cy = bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2
-            for p in panels:
-                if p.x <= cx <= p.x + p.w and p.y <= cy <= p.y + p.h:
-                    return p.index
-            return None
-
-        for m in find_region_matches(gray):
-            findings.append({'figure': f'intra/{fig.name}',
-                             'a_bbox': m.a_bbox, 'b_bbox': m.b_bbox,
-                             'transform': m.transform, 'ncc': m.ncc,
-                             'n_inliers': m.n_inliers, 'score': m.score,
-                             'a_panel': _panel_of(m.a_bbox),
-                             'b_panel': _panel_of(m.b_bbox)})
+    for row in analyze_intra(data_dir / 'intra', 14, 0.55, verbose=False):
+        for f in row['findings']:
+            findings.append({**f, 'figure': Path(row['path']).relative_to(dres).as_posix()})
     t_intra = time.perf_counter() - t2
     peak.append(proc.memory_info().rss)
 
@@ -476,12 +453,12 @@ def score_intra(res, gt):
 # ---------------------------------------------------------------- main
 
 
-DETECTORS = {'v2': run_v2, 'v3': run_v3_pure, 'v4': run_v3, 'v3m': run_v3m}
+DETECTORS = {'v6': run_v3, 'v2': run_v2, 'v3': run_v3_pure, 'v4': run_v3, 'v3m': run_v3m}
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--detector', default='v2')
+    ap.add_argument('--detector', default='v6')
     ap.add_argument('--data', default='bench/data')
     ap.add_argument('--out', default=None)
     ap.add_argument('--workers', type=int, default=8)
